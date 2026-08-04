@@ -1,12 +1,12 @@
 [Setup]
 AppName=OBS AirPlay Receiver
-AppVersion=2.1.0
+AppVersion=2.2.0
 AppPublisher=aomkoyo
 AppPublisherURL=https://github.com/aomkoyo/obs-airplay-receiver
 DefaultDirName={commonappdata}\obs-studio\plugins\obs-airplay-receiver
 DirExistsWarning=no
 OutputDir=.
-OutputBaseFilename=OBS-AirPlay-Receiver-Setup-v2.1.0
+OutputBaseFilename=OBS-AirPlay-Receiver-Setup-v2.2.0
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=admin
@@ -20,6 +20,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 Source: "artifact\obs-airplay-receiver.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
 Source: "artifact\libcrypto-*.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "artifact\avcodec-61.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "artifact\avutil-59.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "artifact\swscale-8.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
+Source: "artifact\swresample-5.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
 Source: "artifact\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Messages]

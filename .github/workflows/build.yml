@@ -32,11 +32,13 @@ jobs:
           git clone --depth 1 --branch v1.73.6 \
             https://github.com/FDH2/UxPlay.git deps/UxPlay
 
-      - name: Download OBS Studio SDK 32.1.1
+      # OBS 32+ rejects modules built against a newer libobs. Building with the
+      # oldest supported SDK produces one binary that loads on OBS 30 and newer.
+      - name: Download baseline OBS Studio SDK 30.0.0
         shell: bash
         run: |
           curl -L -o deps/obs-sdk.zip \
-            "https://github.com/obsproject/obs-studio/archive/refs/tags/32.1.1.zip"
+            "https://github.com/obsproject/obs-studio/archive/refs/tags/30.0.0.zip"
           mkdir -p deps/obs-sdk
           cd deps/obs-sdk
           unzip -q ../obs-sdk.zip
@@ -44,7 +46,7 @@ jobs:
       - name: Create obsconfig.h for OBS SDK
         shell: bash
         run: |
-          cat > deps/obs-sdk/obs-studio-32.1.1/libobs/obsconfig.h << 'EOF'
+          cat > deps/obs-sdk/obs-studio-30.0.0/libobs/obsconfig.h << 'EOF'
           #pragma once
           #define OBS_DATA_PATH "data"
           #define OBS_PLUGIN_PATH "obs-plugins/64bit"
@@ -53,32 +55,22 @@ jobs:
           #define OBS_BETA 0
           EOF
 
-      - name: Download FFmpeg 7.1 headers
+      # Ship our own FFmpeg 7 DLLs. OBS 32.2 moved to FFmpeg 8 and no longer
+      # contains the avcodec-61/avutil-59 DLLs this plugin was linked against.
+      - name: Download FFmpeg 7.1 shared runtime and SDK
         shell: bash
         run: |
-          curl -L -o deps/ffmpeg7-headers.zip \
-            "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.1.zip"
-          cd deps
-          unzip -q ffmpeg7-headers.zip
-          mkdir -p ffmpeg7-include
-          for lib in libavcodec libavutil libswscale libswresample; do
-            mkdir -p ffmpeg7-include/$lib
-            cp FFmpeg-n7.1.1/$lib/*.h ffmpeg7-include/$lib/
+          curl -L -o deps/ffmpeg7-shared.zip \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+          mkdir -p deps/ffmpeg7-extract
+          unzip -q deps/ffmpeg7-shared.zip -d deps/ffmpeg7-extract
+          mv deps/ffmpeg7-extract/ffmpeg-* deps/ffmpeg7-runtime
+          for file in \
+            include/libavcodec/avcodec.h lib/avcodec.lib \
+            bin/avcodec-61.dll bin/avutil-59.dll \
+            bin/swscale-8.dll bin/swresample-5.dll; do
+            test -f "deps/ffmpeg7-runtime/$file" || exit 1
           done
-          # Create required generated headers
-          cat > ffmpeg7-include/libavutil/avconfig.h << 'AVEOF'
-          #ifndef AVUTIL_AVCONFIG_H
-          #define AVUTIL_AVCONFIG_H
-          #define AV_HAVE_BIGENDIAN 0
-          #define AV_HAVE_FAST_UNALIGNED 1
-          #endif
-          AVEOF
-          cat > ffmpeg7-include/libavutil/ffversion.h << 'FFEOF'
-          #ifndef AVUTIL_FFVERSION_H
-          #define AVUTIL_FFVERSION_H
-          #define FFMPEG_VERSION "7.1.1"
-          #endif
-          FFEOF
 
       - name: Download libplist 2.7.0
         shell: bash
@@ -177,6 +169,7 @@ jobs:
               bfree
               bmemdup
               bstrdup
+              os_gettime_ns
               text_lookup_destroy
               text_lookup_getstr
               obs_module_load_locale
@@ -202,62 +195,11 @@ jobs:
 
           # dnssd.dll is loaded dynamically by UxPlay 1.73's dnssd.c - no import lib needed
 
-          mkdir -p deps/obs-ffmpeg-libs
-
-          cat > deps/avcodec.def << 'FFDEF'
-          LIBRARY avcodec-61
-          EXPORTS
-              avcodec_find_decoder
-              avcodec_find_decoder_by_name
-              avcodec_alloc_context3
-              avcodec_free_context
-              avcodec_open2
-              avcodec_send_packet
-              avcodec_receive_frame
-              av_packet_alloc
-              av_packet_free
-          FFDEF
-
-          cat > deps/avutil.def << 'FFDEF'
-          LIBRARY avutil-59
-          EXPORTS
-              av_frame_alloc
-              av_frame_free
-              av_image_alloc
-              av_freep
-              av_free
-              av_malloc
-              av_mallocz
-              av_strerror
-              av_channel_layout_default
-              av_get_pix_fmt_string
-          FFDEF
-
-          cat > deps/swscale.def << 'FFDEF'
-          LIBRARY swscale-8
-          EXPORTS
-              sws_getContext
-              sws_freeContext
-              sws_scale
-          FFDEF
-
-          cat > deps/swresample.def << 'FFDEF'
-          LIBRARY swresample-5
-          EXPORTS
-              swr_alloc_set_opts2
-              swr_init
-              swr_free
-              swr_convert
-          FFDEF
-
       - name: Generate import libraries from def files
         shell: cmd
         run: |
           lib /def:deps\obs.def /out:deps\obs.lib /machine:x64
           lib /def:deps\w32-pthreads.def /out:deps\w32-pthreads.lib /machine:x64
-          for %%f in (avcodec avutil swscale swresample) do (
-            lib /def:deps\%%f.def /out:deps\obs-ffmpeg-libs\%%f.lib /machine:x64
-          )
 
       - name: Set OpenSSL path
         id: openssl
@@ -332,10 +274,6 @@ jobs:
           # "joined = 1" is inside a locked region at thread exit)
           sed -i '0,/httpd->joined = 1;/s//httpd->joined = 1;\n    MUTEX_CREATE(httpd->run_mutex);/' "$UXLIB/httpd.c"
 
-          # Diagnostic: count skipped no-data audio markers so the OBS log
-          # proves the audio thread is reading the data socket
-          sed -i 's|/\* this is a "no data" packet \*/|{ static int nodata_count = 0; if ((nodata_count++ % 2000) == 0) logger_log(raop_rtp->logger, LOGGER_INFO, "raop_rtp audio: no-data markers so far: %d", nodata_count); }|' "$UXLIB/raop_rtp.c"
-
           # Create uxplay-build CMakeLists.txt
           mkdir -p deps/uxplay-build
           cat > deps/uxplay-build/CMakeLists.txt << 'CMEOF'
@@ -346,7 +284,7 @@ jobs:
           if(NOT DEFINED OPENSSL_DIR)
               set(OPENSSL_DIR "C:/Program Files/OpenSSL")
           endif()
-          set(W32_PTHREADS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../obs-sdk/obs-studio-32.1.1/deps/w32-pthreads")
+          set(W32_PTHREADS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../obs-sdk/obs-studio-30.0.0/deps/w32-pthreads")
           aux_source_directory(${UXPLAY_LIB}/playfair playfair_src)
           add_library(playfair STATIC ${playfair_src})
           target_include_directories(playfair PUBLIC ${UXPLAY_LIB}/playfair)
@@ -421,6 +359,10 @@ jobs:
         run: |
           mkdir -p artifact
           cp build/obs-airplay-receiver.dll artifact/
+          cp deps/ffmpeg7-runtime/bin/avcodec-61.dll artifact/
+          cp deps/ffmpeg7-runtime/bin/avutil-59.dll artifact/
+          cp deps/ffmpeg7-runtime/bin/swscale-8.dll artifact/
+          cp deps/ffmpeg7-runtime/bin/swresample-5.dll artifact/
           OPENSSL_DIR="${{ steps.openssl.outputs.dir }}"
           # copy whatever libcrypto version the DLL was linked against
           cp "$OPENSSL_DIR"/bin/libcrypto-*-x64.dll artifact/ 2>/dev/null ||
@@ -429,6 +371,18 @@ jobs:
           cp install.bat artifact/
           cp uninstall.bat artifact/
           cp README.md artifact/
+
+      - name: Verify packaged runtime dependencies
+        shell: cmd
+        run: |
+          dumpbin /nologo /dependents artifact\obs-airplay-receiver.dll > artifact\dependencies.txt
+          findstr /c:"avcodec-61.dll" artifact\dependencies.txt || exit /b 1
+          findstr /c:"avutil-59.dll" artifact\dependencies.txt || exit /b 1
+          findstr /c:"swscale-8.dll" artifact\dependencies.txt || exit /b 1
+          findstr /c:"swresample-5.dll" artifact\dependencies.txt || exit /b 1
+          for %%f in (avcodec-61.dll avutil-59.dll swscale-8.dll swresample-5.dll) do (
+            if not exist artifact\%%f exit /b 1
+          )
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

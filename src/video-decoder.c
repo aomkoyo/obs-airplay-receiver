@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
+
+#define MAX_VIDEO_DIMENSION 8192
 
 struct video_decoder {
 	const AVCodec *codec;
@@ -28,6 +31,7 @@ struct video_decoder {
 	int nv12_linesize[4];
 	int nv12_width;
 	int nv12_height;
+	int sws_src_format;
 
 	bool initialized;
 	int log_count;
@@ -60,6 +64,7 @@ struct video_decoder *video_decoder_create(void)
 	dec->ctx->thread_count = 1;
 	dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+	dec->sws_src_format = AV_PIX_FMT_NONE;
 
 	if (avcodec_open2(dec->ctx, dec->codec, NULL) < 0) {
 		fprintf(stderr, "[AirPlay] Failed to open H264 decoder\n");
@@ -129,6 +134,7 @@ static bool ensure_nv12_buffer(struct video_decoder *dec, int width, int height)
 	if (dec->sws) {
 		sws_freeContext(dec->sws);
 		dec->sws = NULL;
+		dec->sws_src_format = AV_PIX_FMT_NONE;
 	}
 
 	return true;
@@ -163,8 +169,11 @@ bool video_decoder_decode(struct video_decoder *dec, const uint8_t *h264_data,
 			  size_t h264_size, uint64_t pts,
 			  struct decoded_frame *out_frame)
 {
-	if (!dec || !dec->initialized)
+	if (!dec || !dec->initialized || !h264_data || !h264_size ||
+	    h264_size > INT_MAX || !out_frame)
 		return false;
+
+	memset(out_frame, 0, sizeof(*out_frame));
 
 	dec->pkt->data = (uint8_t *)h264_data;
 	dec->pkt->size = (int)h264_size;
@@ -189,18 +198,28 @@ bool video_decoder_decode(struct video_decoder *dec, const uint8_t *h264_data,
 	if (!got_picture)
 		return false;
 
-	if (dec->frame->width == 0 || dec->frame->height == 0)
+	if (dec->frame->width <= 0 || dec->frame->height <= 0 ||
+	    dec->frame->width > MAX_VIDEO_DIMENSION ||
+	    dec->frame->height > MAX_VIDEO_DIMENSION ||
+	    dec->frame->format < 0)
 		return false;
 
 	/* Convert to RGBA and copy — OBS async video needs stable buffers */
 	int w = dec->frame->width;
 	int h = dec->frame->height;
 
-	if (w != dec->nv12_width || h != dec->nv12_height || !dec->sws) {
+	if (w != dec->nv12_width || h != dec->nv12_height || !dec->sws ||
+	    dec->sws_src_format != dec->frame->format) {
 		if (dec->sws)
 			sws_freeContext(dec->sws);
+		dec->sws = NULL;
 		if (dec->nv12_data[0])
 			av_freep(&dec->nv12_data[0]);
+		memset(dec->nv12_data, 0, sizeof(dec->nv12_data));
+		memset(dec->nv12_linesize, 0, sizeof(dec->nv12_linesize));
+		dec->nv12_width = 0;
+		dec->nv12_height = 0;
+		dec->sws_src_format = AV_PIX_FMT_NONE;
 
 		dec->sws = sws_getContext(w, h,
 			(enum AVPixelFormat)dec->frame->format,
@@ -209,15 +228,25 @@ bool video_decoder_decode(struct video_decoder *dec, const uint8_t *h264_data,
 		if (!dec->sws)
 			return false;
 
-		av_image_alloc(dec->nv12_data, dec->nv12_linesize,
-			       w, h, AV_PIX_FMT_RGBA, 32);
+		int alloc_ret = av_image_alloc(dec->nv12_data,
+					       dec->nv12_linesize, w, h,
+					       AV_PIX_FMT_RGBA, 32);
+		if (alloc_ret < 0) {
+			sws_freeContext(dec->sws);
+			dec->sws = NULL;
+			return false;
+		}
 		dec->nv12_width = w;
 		dec->nv12_height = h;
+		dec->sws_src_format = dec->frame->format;
 	}
 
-	sws_scale(dec->sws, (const uint8_t *const *)dec->frame->data,
-		  dec->frame->linesize, 0, h,
-		  dec->nv12_data, dec->nv12_linesize);
+	int scaled = sws_scale(dec->sws,
+			       (const uint8_t *const *)dec->frame->data,
+			       dec->frame->linesize, 0, h, dec->nv12_data,
+			       dec->nv12_linesize);
+	if (scaled <= 0)
+		return false;
 
 	out_frame->data[0] = dec->nv12_data[0];
 	out_frame->linesize[0] = dec->nv12_linesize[0];
@@ -231,8 +260,10 @@ bool video_decoder_decode(struct video_decoder *dec, const uint8_t *h264_data,
 bool video_decoder_flush(struct video_decoder *dec,
 			 struct decoded_frame *out_frame)
 {
-	if (!dec || !dec->initialized)
+	if (!dec || !dec->initialized || !out_frame)
 		return false;
+
+	memset(out_frame, 0, sizeof(*out_frame));
 
 	/* Send flush signal */
 	avcodec_send_packet(dec->ctx, NULL);
@@ -241,10 +272,13 @@ bool video_decoder_flush(struct video_decoder *dec,
 	if (ret < 0)
 		return false;
 
-	if (dec->frame->format != AV_PIX_FMT_NV12) {
-		if (!convert_to_nv12(dec, dec->frame))
-			return false;
-	}
+	if (dec->frame->width <= 0 || dec->frame->height <= 0 ||
+	    dec->frame->width > MAX_VIDEO_DIMENSION ||
+	    dec->frame->height > MAX_VIDEO_DIMENSION)
+		return false;
+
+	if (!convert_to_nv12(dec, dec->frame))
+		return false;
 
 	out_frame->data[0] = dec->nv12_data[0];
 	out_frame->data[1] = dec->nv12_data[1];

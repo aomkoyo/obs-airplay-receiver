@@ -33,6 +33,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
+REM Copy the private FFmpeg 7 runtime. OBS 32.2+ ships FFmpeg 8, so the
+REM plugin cannot rely on OBS itself to provide these ABI-specific DLLs.
+echo Copying FFmpeg runtime DLLs...
+for %%F in (avcodec-61.dll avutil-59.dll swscale-8.dll swresample-5.dll) do (
+    if not exist "%SCRIPT_DIR%%%F" (
+        echo ERROR: Missing required file %%F
+        pause
+        exit /b 1
+    )
+    copy /y "%SCRIPT_DIR%%%F" "%PLUGIN_DIR%\" >nul
+    if errorlevel 1 (
+        echo ERROR: Failed to copy %%F
+        pause
+        exit /b 1
+    )
+)
+
 REM Copy OpenSSL dependency (version-agnostic)
 echo Copying libcrypto DLL...
 copy /y "%SCRIPT_DIR%libcrypto-*.dll" "%PLUGIN_DIR%\" >nul

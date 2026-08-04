@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 
 /* UxPlay's raop API */
 #include "raop.h"
@@ -23,6 +24,7 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <windows.h>
 #include <iphlpapi.h>
 #include <process.h>
 #define getpid _getpid
@@ -36,16 +38,29 @@
 #define AIRPLAY_UDP_CONTROL 6001
 #define AIRPLAY_UDP_DATA 6000
 
+#define MAX_VIDEO_PACKET_SIZE (32 * 1024 * 1024)
+#define MAX_AUDIO_PACKET_SIZE (1024 * 1024)
+#define MAX_AUDIO_FRAMES_PER_PACKET 8192
+#define MAX_TIMESTAMP_DRIFT_NS 3000000000ULL
+
 struct airplay_source {
 	obs_source_t *source;
 
 	/* UxPlay components */
 	raop_t *raop;
 	dnssd_t *dnssd;
+	bool dnssd_raop_registered;
+	bool dnssd_airplay_registered;
 
 	/* Decoders */
 	struct video_decoder *vdec;
 	struct audio_decoder *adec;
+	pthread_mutex_t video_mutex;
+	pthread_mutex_t audio_mutex;
+	pthread_mutex_t timestamp_mutex;
+	bool video_mutex_ready;
+	bool audio_mutex_ready;
+	bool timestamp_mutex_ready;
 
 	/* Settings */
 	char server_name[256];
@@ -56,9 +71,16 @@ struct airplay_source {
 	int cfg_max_fps;
 
 	/* State */
-	int width;
-	int height;
-	int open_connections;
+	volatile LONG width;
+	volatile LONG height;
+	volatile LONG open_connections;
+	volatile LONG stopping;
+	int video_frame_count;
+
+	/* Converts AirPlay wall-clock timestamps to OBS monotonic time. */
+	bool timestamp_anchor_set;
+	uint64_t remote_timestamp_anchor;
+	uint64_t local_timestamp_anchor;
 
 	/* Audio diagnostics */
 	int audio_pkts;
@@ -68,6 +90,62 @@ struct airplay_source {
 	bool warned_audio_ct;
 	bool warned_h265;
 };
+
+static bool is_stopping(struct airplay_source *ctx)
+{
+	return !ctx || InterlockedCompareExchange(&ctx->stopping, 0, 0) != 0;
+}
+
+static uint64_t timestamp_diff(uint64_t a, uint64_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+static void reset_timestamp_mapper(struct airplay_source *ctx)
+{
+	if (!ctx || !ctx->timestamp_mutex_ready)
+		return;
+
+	pthread_mutex_lock(&ctx->timestamp_mutex);
+	ctx->timestamp_anchor_set = false;
+	ctx->remote_timestamp_anchor = 0;
+	ctx->local_timestamp_anchor = 0;
+	pthread_mutex_unlock(&ctx->timestamp_mutex);
+}
+
+static uint64_t map_timestamp(struct airplay_source *ctx, uint64_t remote_ts)
+{
+	uint64_t now = os_gettime_ns();
+	if (!ctx || !ctx->timestamp_mutex_ready || !remote_ts)
+		return now;
+
+	pthread_mutex_lock(&ctx->timestamp_mutex);
+
+	uint64_t mapped = now;
+	if (!ctx->timestamp_anchor_set) {
+		ctx->timestamp_anchor_set = true;
+		ctx->remote_timestamp_anchor = remote_ts;
+		ctx->local_timestamp_anchor = now;
+	} else if (remote_ts >= ctx->remote_timestamp_anchor) {
+		uint64_t delta = remote_ts - ctx->remote_timestamp_anchor;
+		if (UINT64_MAX - ctx->local_timestamp_anchor >= delta)
+			mapped = ctx->local_timestamp_anchor + delta;
+	} else {
+		uint64_t delta = ctx->remote_timestamp_anchor - remote_ts;
+		if (ctx->local_timestamp_anchor >= delta)
+			mapped = ctx->local_timestamp_anchor - delta;
+	}
+
+	/* Re-anchor after a clock jump or malformed timestamp. */
+	if (timestamp_diff(mapped, now) > MAX_TIMESTAMP_DRIFT_NS) {
+		ctx->remote_timestamp_anchor = remote_ts;
+		ctx->local_timestamp_anchor = now;
+		mapped = now;
+	}
+
+	pthread_mutex_unlock(&ctx->timestamp_mutex);
+	return mapped;
+}
 
 /* ---------- MAC address helpers ---------- */
 
@@ -93,27 +171,44 @@ static void parse_hw_addr(const char *str, char *hw, int *hw_len)
 static void cb_conn_init(void *cls)
 {
 	struct airplay_source *ctx = cls;
-	ctx->open_connections++;
-	ctx->audio_pkts = 0;
-	ctx->audio_fails = 0;
-	ctx->audio_output_logged = false;
-	blog(LOG_INFO, "[AirPlay] Connection init (open: %d)",
-	     ctx->open_connections);
+	if (is_stopping(ctx))
+		return;
+
+	LONG open = InterlockedIncrement(&ctx->open_connections);
+	if (open == 1)
+		reset_timestamp_mapper(ctx);
+
+	if (ctx->audio_mutex_ready) {
+		pthread_mutex_lock(&ctx->audio_mutex);
+		ctx->audio_pkts = 0;
+		ctx->audio_fails = 0;
+		ctx->audio_output_logged = false;
+		pthread_mutex_unlock(&ctx->audio_mutex);
+	}
+	blog(LOG_INFO, "[AirPlay] Connection init (open: %ld)", open);
 }
 
 static void cb_conn_destroy(void *cls)
 {
 	struct airplay_source *ctx = cls;
-	ctx->open_connections--;
-	blog(LOG_INFO, "[AirPlay] Connection destroy (open: %d)",
-	     ctx->open_connections);
-	if (ctx->open_connections <= 0)
+	if (!ctx)
+		return;
+
+	LONG open = InterlockedDecrement(&ctx->open_connections);
+	if (open < 0) {
+		InterlockedExchange(&ctx->open_connections, 0);
+		open = 0;
+	}
+	blog(LOG_INFO, "[AirPlay] Connection destroy (open: %ld)", open);
+	if (open == 0 && !is_stopping(ctx))
 		obs_source_output_video(ctx->source, NULL);
 }
 
 static void cb_conn_reset(void *cls, int reason)
 {
 	struct airplay_source *ctx = cls;
+	if (is_stopping(ctx))
+		return;
 	blog(LOG_WARNING, "[AirPlay] Connection reset (reason=%d)", reason);
 	obs_source_output_video(ctx->source, NULL);
 }
@@ -121,6 +216,8 @@ static void cb_conn_reset(void *cls, int reason)
 static void cb_conn_teardown(void *cls, bool *t96, bool *t110)
 {
 	(void)cls;
+	if (!t96 || !t110)
+		return;
 	blog(LOG_INFO, "[AirPlay] Connection teardown (audio=%d video=%d)",
 	     (int)*t96, (int)*t110);
 }
@@ -130,52 +227,61 @@ static void cb_conn_feedback(void *cls)
 	(void)cls; /* client keep-alive, ~2s interval */
 }
 
-static int video_frame_count = 0;
-
 static void cb_video_process(void *cls, raop_ntp_t *ntp,
 			     video_decode_struct *data)
 {
 	(void)ntp;
 	struct airplay_source *ctx = cls;
-	if (!ctx->vdec)
+	if (is_stopping(ctx) || !data || !data->data || data->data_len <= 0 ||
+	    data->data_len > MAX_VIDEO_PACKET_SIZE || !ctx->video_mutex_ready)
 		return;
+
+	pthread_mutex_lock(&ctx->video_mutex);
+	if (is_stopping(ctx) || !ctx->vdec) {
+		pthread_mutex_unlock(&ctx->video_mutex);
+		return;
+	}
 
 	if (data->is_h265) {
 		if (!ctx->warned_h265) {
 			ctx->warned_h265 = true;
 			blog(LOG_ERROR, "[AirPlay] H265 video not supported");
 		}
+		pthread_mutex_unlock(&ctx->video_mutex);
 		return;
 	}
 
-	if (video_frame_count < 5) {
+	if (ctx->video_frame_count < 5) {
 		blog(LOG_INFO, "[AirPlay] video_process: %d bytes, %d NALs, ntp=%llu",
 		     data->data_len, data->nal_count,
 		     (unsigned long long)data->ntp_time_local);
 	}
 
+	uint64_t timestamp = map_timestamp(ctx, data->ntp_time_local);
 	struct decoded_frame frame = {0};
 	if (!video_decoder_decode(ctx->vdec, data->data, data->data_len,
-				  data->ntp_time_local, &frame)) {
-		if (video_frame_count < 5)
+				  timestamp, &frame)) {
+		if (ctx->video_frame_count < 5)
 			blog(LOG_WARNING, "[AirPlay] video decode FAILED");
+		pthread_mutex_unlock(&ctx->video_mutex);
 		return;
 	}
-	video_frame_count++;
+	ctx->video_frame_count++;
 
 	struct obs_source_frame obs_frame = {0};
 	obs_frame.format = VIDEO_FORMAT_RGBA;
 	obs_frame.width = frame.width;
 	obs_frame.height = frame.height;
-	obs_frame.timestamp = data->ntp_time_local; /* nanoseconds */
+	obs_frame.timestamp = frame.pts > 0 ? (uint64_t)frame.pts : timestamp;
 
 	obs_frame.data[0] = frame.data[0];
 	obs_frame.linesize[0] = frame.linesize[0];
 
 	obs_source_output_video(ctx->source, &obs_frame);
 
-	ctx->width = frame.width;
-	ctx->height = frame.height;
+	InterlockedExchange(&ctx->width, frame.width);
+	InterlockedExchange(&ctx->height, frame.height);
+	pthread_mutex_unlock(&ctx->video_mutex);
 }
 
 static void cb_video_pause(void *cls)
@@ -191,6 +297,8 @@ static void cb_video_resume(void *cls)
 static void cb_video_reset(void *cls, reset_type_t reset_type)
 {
 	struct airplay_source *ctx = cls;
+	if (is_stopping(ctx))
+		return;
 	blog(LOG_INFO, "[AirPlay] video reset (type=%d)", (int)reset_type);
 	obs_source_output_video(ctx->source, NULL);
 }
@@ -211,6 +319,15 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 {
 	(void)ntp;
 	struct airplay_source *ctx = cls;
+	if (is_stopping(ctx) || !data || !data->data || data->data_len <= 0 ||
+	    data->data_len > MAX_AUDIO_PACKET_SIZE || !ctx->audio_mutex_ready)
+		return;
+
+	pthread_mutex_lock(&ctx->audio_mutex);
+	if (is_stopping(ctx)) {
+		pthread_mutex_unlock(&ctx->audio_mutex);
+		return;
+	}
 
 	if (ctx->audio_pkts < 5 || ctx->audio_pkts % 500 == 0) {
 		blog(LOG_INFO,
@@ -221,10 +338,8 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 	}
 	ctx->audio_pkts++;
 
-	if (data->data_len <= 0)
-		return;
-
 	struct obs_source_audio obs_audio = {0};
+	uint64_t timestamp = map_timestamp(ctx, data->ntp_time_local);
 
 	if (data->ct == 1) {
 		/* Raw PCM S16LE 44100 stereo - no decoder needed */
@@ -240,7 +355,7 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 				blog(LOG_ERROR,
 				     "[AirPlay] audio decoder missing - no audio");
 			}
-			return;
+			goto done;
 		}
 
 		if (!audio_decoder_set_format(ctx->adec, data->ct)) {
@@ -250,19 +365,19 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 				     "[AirPlay] cannot decode audio ct=%u",
 				     data->ct);
 			}
-			return;
+			goto done;
 		}
 
 		struct decoded_audio audio = {0};
 		if (!audio_decoder_decode(ctx->adec, data->data,
 					  data->data_len,
-					  data->ntp_time_local, &audio)) {
+					  timestamp, &audio)) {
 			if (ctx->audio_fails < 10)
 				blog(LOG_WARNING,
 				     "[AirPlay] audio decode failed (pkt %d, ct=%u, len=%d)",
 				     ctx->audio_pkts, data->ct, data->data_len);
 			ctx->audio_fails++;
-			return;
+			goto done;
 		}
 
 		obs_audio.data[0] = audio.data;
@@ -271,9 +386,17 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 							   : SPEAKERS_MONO;
 		obs_audio.format = AUDIO_FORMAT_FLOAT;
 		obs_audio.samples_per_sec = (uint32_t)audio.sample_rate;
+		if (audio.pts > 0)
+			timestamp = audio.pts;
 	}
 
-	obs_audio.timestamp = data->ntp_time_local; /* nanoseconds */
+	if (!obs_audio.data[0] || !obs_audio.frames ||
+	    obs_audio.frames > MAX_AUDIO_FRAMES_PER_PACKET ||
+	    obs_audio.samples_per_sec < 8000 ||
+	    obs_audio.samples_per_sec > 192000)
+		goto done;
+
+	obs_audio.timestamp = timestamp;
 
 	if (!ctx->audio_output_logged) {
 		ctx->audio_output_logged = true;
@@ -283,6 +406,9 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp,
 	}
 
 	obs_source_output_audio(ctx->source, &obs_audio);
+
+done:
+	pthread_mutex_unlock(&ctx->audio_mutex);
 }
 
 static void cb_audio_flush(void *cls) { (void)cls; }
@@ -307,6 +433,8 @@ static void cb_audio_get_format(void *cls, unsigned char *ct,
 	/* Informational: the client tells us the negotiated audio format.
 	 * Never write to *ct - it is passed on to the RTP layer. */
 	(void)cls;
+	if (!ct || !spf || !usingScreen || !isMedia || !audioFormat)
+		return;
 	blog(LOG_INFO,
 	     "[AirPlay] audio format: ct=%u spf=%u usingScreen=%d isMedia=%d audioFormat=0x%llx",
 	     *ct, *spf, (int)*usingScreen, (int)*isMedia,
@@ -317,8 +445,12 @@ static void cb_video_report_size(void *cls, float *ws, float *hs,
 				 float *w, float *h)
 {
 	struct airplay_source *ctx = cls;
-	ctx->width = (int)*ws;
-	ctx->height = (int)*hs;
+	if (is_stopping(ctx) || !ws || !hs || !w || !h)
+		return;
+	if (*ws <= 0.0f || *hs <= 0.0f || *ws > 8192.0f || *hs > 8192.0f)
+		return;
+	InterlockedExchange(&ctx->width, (LONG)*ws);
+	InterlockedExchange(&ctx->height, (LONG)*hs);
 	blog(LOG_INFO, "[AirPlay] Video size: %.0fx%.0f (source) %.0fx%.0f",
 	     *ws, *hs, *w, *h);
 }
@@ -326,6 +458,8 @@ static void cb_video_report_size(void *cls, float *ws, float *hs,
 static void cb_log(void *cls, int level, const char *msg)
 {
 	(void)cls;
+	if (!msg)
+		return;
 	int obs_level = LOG_DEBUG;
 	if (level <= LOGGER_ERR) obs_level = LOG_ERROR;
 	else if (level <= LOGGER_WARNING) obs_level = LOG_WARNING;
@@ -335,8 +469,18 @@ static void cb_log(void *cls, int level, const char *msg)
 
 /* ---------- Server lifecycle ---------- */
 
+static void stop_server(struct airplay_source *ctx);
+
 static bool start_server(struct airplay_source *ctx)
 {
+	if (!ctx || !ctx->video_mutex_ready || !ctx->audio_mutex_ready ||
+	    !ctx->timestamp_mutex_ready)
+		return false;
+
+	InterlockedExchange(&ctx->stopping, 0);
+	InterlockedExchange(&ctx->open_connections, 0);
+	reset_timestamp_mapper(ctx);
+
 	raop_callbacks_t cbs;
 	memset(&cbs, 0, sizeof(cbs));
 	cbs.cls = ctx;
@@ -378,6 +522,8 @@ static bool start_server(struct airplay_source *ctx)
 	 * keyfile="": ephemeral pairing key (must not be NULL) */
 	if (raop_init2(ctx->raop, 1, mac_str, "") != 0) {
 		blog(LOG_ERROR, "[AirPlay] raop_init2 failed");
+		/* raop_destroy cannot be used before init2 creates httpd because
+		 * UxPlay 1.73 asserts on a NULL httpd. */
 		free(ctx->raop);
 		ctx->raop = NULL;
 		return false;
@@ -432,6 +578,10 @@ static bool start_server(struct airplay_source *ctx)
 				hw, hw_len, &err, 0 /* no pin/password */);
 	if (err || !ctx->dnssd) {
 		blog(LOG_ERROR, "[AirPlay] dnssd_init failed (err=%d)", err);
+		if (ctx->dnssd) {
+			dnssd_destroy(ctx->dnssd);
+			ctx->dnssd = NULL;
+		}
 		raop_destroy(ctx->raop);
 		ctx->raop = NULL;
 		return false;
@@ -439,9 +589,18 @@ static bool start_server(struct airplay_source *ctx)
 
 	raop_set_dnssd(ctx->raop, ctx->dnssd);
 
-	dnssd_register_raop(ctx->dnssd, port);
+	int raop_reg = dnssd_register_raop(ctx->dnssd, port);
+	ctx->dnssd_raop_registered = raop_reg == 0;
 	/* the airplay service must point at the same httpd port */
-	dnssd_register_airplay(ctx->dnssd, port);
+	int airplay_reg = dnssd_register_airplay(ctx->dnssd, port);
+	ctx->dnssd_airplay_registered = airplay_reg == 0;
+	if (!ctx->dnssd_raop_registered || !ctx->dnssd_airplay_registered) {
+		blog(LOG_ERROR,
+		     "[AirPlay] Bonjour registration failed (raop=%d airplay=%d)",
+		     raop_reg, airplay_reg);
+		stop_server(ctx);
+		return false;
+	}
 
 	blog(LOG_INFO, "[AirPlay] Server started: '%s' port=%d mac=%s",
 	     ctx->server_name, port, mac_str);
@@ -451,13 +610,29 @@ static bool start_server(struct airplay_source *ctx)
 
 static void stop_server(struct airplay_source *ctx)
 {
+	if (!ctx)
+		return;
+
+	InterlockedExchange(&ctx->stopping, 1);
+
+	/* Join HTTP/RTP callbacks before unregistering Bonjour: UxPlay request
+	 * handlers can read dnssd data, and unregistering releases that data. */
+	if (ctx->raop)
+		raop_stop_httpd(ctx->raop);
+
+	if (ctx->dnssd && ctx->dnssd_raop_registered) {
+		dnssd_unregister_raop(ctx->dnssd);
+		ctx->dnssd_raop_registered = false;
+	}
+	if (ctx->dnssd && ctx->dnssd_airplay_registered) {
+		dnssd_unregister_airplay(ctx->dnssd);
+		ctx->dnssd_airplay_registered = false;
+	}
 	if (ctx->raop) {
 		raop_destroy(ctx->raop);
 		ctx->raop = NULL;
 	}
 	if (ctx->dnssd) {
-		dnssd_unregister_raop(ctx->dnssd);
-		dnssd_unregister_airplay(ctx->dnssd);
 		dnssd_destroy(ctx->dnssd);
 		ctx->dnssd = NULL;
 	}
@@ -471,7 +646,49 @@ static void parse_resolution(const char *res_str, int *w, int *h)
 	*h = 0;
 	if (!res_str || strcmp(res_str, "0x0") == 0)
 		return;
-	sscanf(res_str, "%dx%d", w, h);
+
+	int parsed_w = 0;
+	int parsed_h = 0;
+	char trailing = '\0';
+	if (sscanf(res_str, "%dx%d%c", &parsed_w, &parsed_h, &trailing) != 2 ||
+	    parsed_w <= 0 || parsed_h <= 0 || parsed_w > 8192 ||
+	    parsed_h > 8192)
+		return;
+
+	*w = parsed_w;
+	*h = parsed_h;
+}
+
+static bool init_source_mutexes(struct airplay_source *ctx)
+{
+	if (pthread_mutex_init(&ctx->video_mutex, NULL) != 0)
+		return false;
+	ctx->video_mutex_ready = true;
+
+	if (pthread_mutex_init(&ctx->audio_mutex, NULL) != 0)
+		return false;
+	ctx->audio_mutex_ready = true;
+
+	if (pthread_mutex_init(&ctx->timestamp_mutex, NULL) != 0)
+		return false;
+	ctx->timestamp_mutex_ready = true;
+	return true;
+}
+
+static void destroy_source_mutexes(struct airplay_source *ctx)
+{
+	if (ctx->timestamp_mutex_ready) {
+		pthread_mutex_destroy(&ctx->timestamp_mutex);
+		ctx->timestamp_mutex_ready = false;
+	}
+	if (ctx->audio_mutex_ready) {
+		pthread_mutex_destroy(&ctx->audio_mutex);
+		ctx->audio_mutex_ready = false;
+	}
+	if (ctx->video_mutex_ready) {
+		pthread_mutex_destroy(&ctx->video_mutex);
+		ctx->video_mutex_ready = false;
+	}
 }
 
 /* ---------- OBS Source API ---------- */
@@ -484,15 +701,22 @@ static const char *airplay_get_name(void *unused)
 
 static void *airplay_create(obs_data_t *settings, obs_source_t *source)
 {
-#ifdef _WIN32
-	WSADATA wsa;
-	WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-
 	struct airplay_source *ctx = bzalloc(sizeof(struct airplay_source));
+	if (!ctx || !settings || !source) {
+		bfree(ctx);
+		return NULL;
+	}
+
 	ctx->source = source;
 	ctx->width = 1920;
 	ctx->height = 1080;
+
+	if (!init_source_mutexes(ctx)) {
+		blog(LOG_ERROR, "[AirPlay] synchronization initialization failed");
+		destroy_source_mutexes(ctx);
+		bfree(ctx);
+		return NULL;
+	}
 
 	ctx->vdec = video_decoder_create();
 	ctx->adec = audio_decoder_create();
@@ -511,6 +735,8 @@ static void *airplay_create(obs_data_t *settings, obs_source_t *source)
 	parse_resolution(res, &ctx->cfg_width, &ctx->cfg_height);
 
 	int fps_val = (int)obs_data_get_int(settings, "fps_preset");
+	if (fps_val < 1 || fps_val > 240)
+		fps_val = 60;
 	ctx->cfg_fps = fps_val;
 	ctx->cfg_max_fps = fps_val;
 
@@ -531,16 +757,22 @@ static void airplay_destroy(void *data)
 	if (ctx->vdec) video_decoder_destroy(ctx->vdec);
 	if (ctx->adec) audio_decoder_destroy(ctx->adec);
 
+	destroy_source_mutexes(ctx);
 	bfree(ctx);
 }
 
 static void airplay_update(void *data, obs_data_t *settings)
 {
 	struct airplay_source *ctx = data;
+	if (!ctx || !settings)
+		return;
+
 	const char *name = obs_data_get_string(settings, "server_name");
 	bool random_mac = obs_data_get_bool(settings, "use_random_mac");
 	const char *res = obs_data_get_string(settings, "resolution");
 	int fps = (int)obs_data_get_int(settings, "fps_preset");
+	if (fps < 1 || fps > 240)
+		fps = 60;
 
 	int w = 0, h = 0;
 	parse_resolution(res, &w, &h);
@@ -612,12 +844,16 @@ static void airplay_get_defaults(obs_data_t *s)
 
 static uint32_t airplay_get_width(void *data)
 {
-	return ((struct airplay_source *)data)->width;
+	struct airplay_source *ctx = data;
+	LONG width = ctx ? InterlockedCompareExchange(&ctx->width, 0, 0) : 0;
+	return width > 0 ? (uint32_t)width : 0;
 }
 
 static uint32_t airplay_get_height(void *data)
 {
-	return ((struct airplay_source *)data)->height;
+	struct airplay_source *ctx = data;
+	LONG height = ctx ? InterlockedCompareExchange(&ctx->height, 0, 0) : 0;
+	return height > 0 ? (uint32_t)height : 0;
 }
 
 /* ---------- Register ---------- */

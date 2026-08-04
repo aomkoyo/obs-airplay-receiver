@@ -6,39 +6,36 @@ REM
 REM Prerequisites:
 REM   1. Visual Studio 2019/2022 with C/C++ workload
 REM   2. CMake 3.16+
-REM   3. OBS Studio (installed or built from source)
-REM   4. FFmpeg development libraries
+REM   3. Dependencies prepared under deps (see README)
 REM
-REM Set these paths before building:
-REM   OBS_DIR     - Path to OBS Studio install
-REM   FFMPEG_DIR  - Path to FFmpeg dev libraries
+REM Optional overrides:
+REM   OPENSSL_DIR - Path to OpenSSL
+REM   FFMPEG_ROOT - Path to the FFmpeg 7 shared SDK/runtime
 REM
 REM Example:
-REM   set OBS_DIR=C:\Program Files\obs-studio
-REM   set FFMPEG_DIR=C:\ffmpeg-shared
+REM   set OPENSSL_DIR=C:\OpenSSL
+REM   set FFMPEG_ROOT=C:\ffmpeg-7.1-shared
 REM   build.bat
 REM ============================================
 
-if not defined OBS_DIR (
-    echo.
-    echo WARNING: OBS_DIR not set. Trying default location...
-    if exist "C:\Program Files\obs-studio" (
-        set "OBS_DIR=C:\Program Files\obs-studio"
-    ) else (
-        echo ERROR: Cannot find OBS Studio. Please set OBS_DIR.
-        echo Example: set OBS_DIR=C:\Program Files\obs-studio
-        exit /b 1
-    )
+if not exist "deps\obs-sdk\obs-studio-30.0.0\libobs" (
+    echo ERROR: Missing baseline OBS 30.0.0 SDK under deps\obs-sdk.
+    echo See README.md Building from Source.
+    exit /b 1
 )
 
-echo Using OBS_DIR: %OBS_DIR%
-
-if defined FFMPEG_DIR (
-    echo Using FFMPEG_DIR: %FFMPEG_DIR%
-    set FFMPEG_CMAKE=-DFFMPEG_DIR="%FFMPEG_DIR%"
+if defined FFMPEG_ROOT (
+    echo Using FFMPEG_ROOT: %FFMPEG_ROOT%
+    set FFMPEG_CMAKE=-DFFMPEG_ROOT="%FFMPEG_ROOT%"
 ) else (
-    echo FFMPEG_DIR not set - will try pkg-config or system paths
+    echo Using FFmpeg from deps\ffmpeg7-runtime
     set FFMPEG_CMAKE=
+)
+
+if defined OPENSSL_DIR (
+    set OPENSSL_CMAKE=-DOPENSSL_DIR="%OPENSSL_DIR%"
+) else (
+    set OPENSSL_CMAKE=
 )
 
 REM Create build directory
@@ -47,13 +44,13 @@ cd build
 
 REM Configure with CMake
 cmake .. -G "Visual Studio 17 2022" -A x64 ^
-    -DOBS_DIR="%OBS_DIR%" ^
-    %FFMPEG_CMAKE%
+    %FFMPEG_CMAKE% ^
+    %OPENSSL_CMAKE%
 
 if errorlevel 1 (
     echo.
     echo CMake configuration failed!
-    echo Make sure OBS_DIR and FFMPEG_DIR are set correctly.
+    echo Make sure the dependencies in deps\ are prepared correctly.
     cd ..
     exit /b 1
 )

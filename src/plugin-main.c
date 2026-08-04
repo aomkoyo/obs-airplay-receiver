@@ -7,7 +7,6 @@
 #include "airplay-source.h"
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE("obs-airplay-receiver", "en-US")
 
 bool obs_module_load(void)
 {

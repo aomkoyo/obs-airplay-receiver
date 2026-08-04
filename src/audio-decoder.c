@@ -17,6 +17,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+
+#define AIRPLAY_OUTPUT_CHANNELS 2
+#define AIRPLAY_MIN_SAMPLE_RATE 8000
+#define AIRPLAY_MAX_SAMPLE_RATE 192000
 
 /* AudioSpecificConfig blobs (MPEG-4 ISO 14496-3 1.6.2.1), matching
  * UxPlay's canonical caps for the AirPlay audio streams. */
@@ -193,6 +198,10 @@ bool audio_decoder_set_format(struct audio_decoder *dec, unsigned char ct)
 static bool ensure_swr(struct audio_decoder *dec, const AVFrame *frame)
 {
 	int channels = frame->ch_layout.nb_channels;
+	if (channels <= 0 || channels > 8 ||
+	    frame->sample_rate < AIRPLAY_MIN_SAMPLE_RATE ||
+	    frame->sample_rate > AIRPLAY_MAX_SAMPLE_RATE || frame->format < 0)
+		return false;
 
 	if (dec->swr && dec->swr_in_rate == frame->sample_rate &&
 	    dec->swr_in_channels == channels &&
@@ -203,7 +212,7 @@ static bool ensure_swr(struct audio_decoder *dec, const AVFrame *frame)
 		swr_free(&dec->swr);
 
 	AVChannelLayout out_layout;
-	av_channel_layout_default(&out_layout, channels);
+	av_channel_layout_default(&out_layout, AIRPLAY_OUTPUT_CHANNELS);
 
 	int ret = swr_alloc_set_opts2(&dec->swr,
 				      &out_layout,
@@ -213,6 +222,7 @@ static bool ensure_swr(struct audio_decoder *dec, const AVFrame *frame)
 				      (enum AVSampleFormat)frame->format,
 				      frame->sample_rate,
 				      0, NULL);
+	av_channel_layout_uninit(&out_layout);
 	if (ret < 0 || !dec->swr) {
 		log_av_error("swr_alloc_set_opts2", ret);
 		return false;
@@ -235,8 +245,11 @@ bool audio_decoder_decode(struct audio_decoder *dec, const uint8_t *aac_data,
 			  size_t aac_size, uint64_t pts,
 			  struct decoded_audio *out)
 {
-	if (!dec || !dec->ctx)
+	if (!dec || !dec->ctx || !aac_data || !aac_size ||
+	    aac_size > INT_MAX || !out)
 		return false;
+
+	memset(out, 0, sizeof(*out));
 
 	dec->pkt->data = (uint8_t *)aac_data;
 	dec->pkt->size = (int)aac_size;
@@ -262,12 +275,21 @@ bool audio_decoder_decode(struct audio_decoder *dec, const uint8_t *aac_data,
 
 	int channels = dec->frame->ch_layout.nb_channels;
 	int samples = dec->frame->nb_samples;
+	int sample_rate = dec->frame->sample_rate;
+	if (channels <= 0 || channels > 8 || samples <= 0 ||
+	    sample_rate < AIRPLAY_MIN_SAMPLE_RATE ||
+	    sample_rate > AIRPLAY_MAX_SAMPLE_RATE)
+		return false;
 
 	if (!ensure_swr(dec, dec->frame))
 		return false;
 
 	/* Ensure output buffer is large enough */
-	size_t needed = (size_t)samples * channels * sizeof(float);
+	if ((size_t)samples >
+	    SIZE_MAX / (AIRPLAY_OUTPUT_CHANNELS * sizeof(float)))
+		return false;
+	size_t needed = (size_t)samples * AIRPLAY_OUTPUT_CHANNELS *
+			sizeof(float);
 	if (needed > dec->pcm_buf_size) {
 		float *tmp = realloc(dec->pcm_buf, needed);
 		if (!tmp)
@@ -290,10 +312,11 @@ bool audio_decoder_decode(struct audio_decoder *dec, const uint8_t *aac_data,
 	}
 
 	out->data = (uint8_t *)dec->pcm_buf;
-	out->data_size = (size_t)converted * channels * sizeof(float);
+	out->data_size = (size_t)converted * AIRPLAY_OUTPUT_CHANNELS *
+			 sizeof(float);
 	out->samples = converted;
-	out->channels = channels;
-	out->sample_rate = dec->frame->sample_rate;
+	out->channels = AIRPLAY_OUTPUT_CHANNELS;
+	out->sample_rate = sample_rate;
 	out->pts = dec->frame->pts;
 
 	return true;

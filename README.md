@@ -15,12 +15,12 @@ An OBS Studio plugin that receives **AirPlay screen mirroring** from Apple devic
 - **Configurable Resolution** - Set width and height to match your scene layout
 - **Configurable FPS** - Control the maximum frame rate of the mirrored stream
 - **Auto Discovery** - mDNS/Bonjour advertisement so Apple devices find the receiver automatically
-- **Hardware Decoding** - Tries NVIDIA NVDEC, Intel QSV, and D3D11VA before falling back to software H.264 decoding
+- **Portable Decoding Runtime** - Bundles FFmpeg 7 so OBS's internal FFmpeg version can change safely
 - **Low Latency** - Direct H.264 frame pipeline with minimal buffering
 
 ## Requirements
 
-- **OBS Studio 30+** (tested with 32.1.1)
+- **OBS Studio 30.0+** (single Windows x64 build for OBS 30, 31, and 32+)
 - **Windows 10/11 64-bit**
 - **Apple Bonjour** - Required for mDNS discovery so Apple devices can find the receiver. Install [Bonjour Print Services](https://support.apple.com/kb/DL999) package.
 
@@ -30,7 +30,9 @@ An OBS Studio plugin that receives **AirPlay screen mirroring** from Apple devic
 2. Extract the zip contents
 3. Run `install.bat` as Administrator, or manually copy the files:
    - `obs-airplay-receiver.dll` to `%PROGRAMDATA%\obs-studio\plugins\obs-airplay-receiver\bin\64bit\`
-   - `libcrypto-3-x64.dll` to the same directory
+   - `libcrypto-*-x64.dll` to the same directory
+   - `avcodec-61.dll`, `avutil-59.dll`, `swscale-8.dll`, and
+     `swresample-5.dll` to the same directory
 4. Restart OBS Studio
 
 To uninstall, run `uninstall.bat` as Administrator or delete the `%PROGRAMDATA%\obs-studio\plugins\obs-airplay-receiver` folder.
@@ -72,19 +74,20 @@ All commands below should be run from a **VS Developer Command Prompt**.
    ```
 
 2. **Download dependencies** into the `deps/` directory:
-   - **OBS Studio SDK** (32.1.1) - extract to `deps/obs-sdk/obs-studio-32.1.1/`
+   - **OBS Studio SDK** (30.0.0 compatibility baseline) - extract to
+     `deps/obs-sdk/obs-studio-30.0.0/`
      ```bash
-     curl -L -o deps/obs-sdk.zip https://github.com/obsproject/obs-studio/archive/refs/tags/32.1.1.zip
+     curl -L -o deps/obs-sdk.zip https://github.com/obsproject/obs-studio/archive/refs/tags/30.0.0.zip
      cd deps && mkdir obs-sdk && cd obs-sdk && tar -xf ../obs-sdk.zip && cd ..\..
      ```
-   - **FFmpeg 7.1 headers** - extract to `deps/ffmpeg7-include/`
+   - **FFmpeg 7.1 LGPL shared SDK/runtime** - extract to
+     `deps/ffmpeg7-runtime/`; it must contain `include/`, `lib/`, and `bin/`
    - **libplist 2.7.0** - extract to `deps/libplist-2.7.0/`
 
 3. **Generate import libraries** from OBS DLLs:
    ```bat
    lib /def:deps\obs.def /out:deps\obs.lib /machine:x64
    lib /def:deps\w32-pthreads.def /out:deps\w32-pthreads.lib /machine:x64
-   lib /def:deps\dnssd.def /out:deps\dnssd.lib /machine:x64
    ```
 
 4. **Build libplist**
@@ -118,6 +121,8 @@ All commands below should be run from a **VS Developer Command Prompt**.
 
 - **Device doesn't see the receiver** - Check that Bonjour is installed and Windows Firewall allows TCP 7000 and UDP 5353
 - **No audio** - Ensure the source's audio monitoring is enabled in the OBS audio mixer
+- **Error 126 / plugin not loaded after an OBS update** - Reinstall from the full
+  v2.2.0+ zip or installer; all four bundled FFmpeg DLLs must be beside the plugin
 - **One client at a time** - AirPlay screen mirroring supports a single connected device
 
 ## Built with Claude Code
