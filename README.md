@@ -22,7 +22,7 @@ An OBS Studio plugin that receives **AirPlay screen mirroring** from Apple devic
 
 - **OBS Studio 30.0+** (single Windows x64 build for OBS 30, 31, and 32+)
 - **Windows 10/11 64-bit**
-- **Apple Bonjour** - Required for mDNS discovery so Apple devices can find the receiver. Install [Bonjour Print Services](https://support.apple.com/kb/DL999) package.
+- **Apple Bonjour** - Required for mDNS discovery so Apple devices can find the receiver. Install [Bonjour Print Services](https://swcdn.apple.com/content/downloads/52/06/071-03198/djcqm50b49h4o03eetqwowrdpf4o9sx71z/Bonjour64.msi) package.
 
 ## Installation
 
