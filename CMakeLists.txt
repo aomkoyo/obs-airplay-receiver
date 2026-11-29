@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(obs-airplay-receiver VERSION 2.2.0 LANGUAGES C)
+project(obs-airplay-receiver VERSION 2.2.0 LANGUAGES C RC)
 
 # --- Paths ---
 set(DEPS_DIR "${CMAKE_SOURCE_DIR}/deps")
@@ -69,11 +69,15 @@ endif()
 set(LIBPLIST_DIR "${DEPS_DIR}/libplist-2.7.0")
 
 # --- Plugin shared library ---
+# ProductName/ProductVersion metadata, required by SignPath file metadata restrictions
+configure_file(src/version.rc.in "${CMAKE_BINARY_DIR}/version.rc" @ONLY)
+
 add_library(obs-airplay-receiver MODULE
     src/plugin-main.c
     src/airplay-source.c
     src/video-decoder.c
     src/audio-decoder.c
+    ${CMAKE_BINARY_DIR}/version.rc
 )
 
 # --- Include directories ---

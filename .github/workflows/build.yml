@@ -60,8 +60,9 @@ jobs:
       - name: Download FFmpeg 7.1 shared runtime and SDK
         shell: bash
         run: |
-          curl -L -o deps/ffmpeg7-shared.zip \
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+          # Pinned: BtbN dropped 7.1 from the rolling "latest" release; month-end autobuilds are kept long-term.
+          curl -fL -o deps/ffmpeg7-shared.zip \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-win64-lgpl-shared-7.1.zip"
           mkdir -p deps/ffmpeg7-extract
           unzip -q deps/ffmpeg7-shared.zip -d deps/ffmpeg7-extract
           mv deps/ffmpeg7-extract/ffmpeg-* deps/ffmpeg7-runtime
@@ -383,6 +384,13 @@ jobs:
           for %%f in (avcodec-61.dll avutil-59.dll swscale-8.dll swresample-5.dll) do (
             if not exist artifact\%%f exit /b 1
           )
+
+      - name: Verify DLL version metadata
+        shell: pwsh
+        run: |
+          $v = (Get-Item artifact/obs-airplay-receiver.dll).VersionInfo
+          $v | Format-List ProductName, ProductVersion, FileVersion
+          if ($v.ProductName -ne 'OBS AirPlay Receiver' -or -not $v.ProductVersion) { exit 1 }
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
