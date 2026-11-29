@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(obs-airplay-receiver VERSION 2.2.0 LANGUAGES C RC)
+project(obs-airplay-receiver VERSION 2.3.0 LANGUAGES C RC)
 
 # --- Paths ---
 set(DEPS_DIR "${CMAKE_SOURCE_DIR}/deps")
