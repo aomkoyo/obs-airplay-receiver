@@ -147,6 +147,24 @@ This entire project — from initial protocol implementation through debugging, 
 
 Contributions welcome! Please open an issue or pull request.
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Only `obs-airplay-receiver.dll` and the installer built by this repository's GitHub Actions workflow are signed. Bundled third-party DLLs (FFmpeg, OpenSSL) are shipped as published by their upstream projects.
+
+Team roles:
+- Committers and reviewers: [Members team](https://github.com/aomkoyo/obs-airplay-receiver/graphs/contributors)
+- Approvers: [Owners](https://github.com/aomkoyo)
+
+Every release signing request is approved manually by an approver.
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+The plugin only advertises itself on the local network (mDNS/Bonjour) and accepts AirPlay connections that the user starts from their own Apple device. It contains no telemetry, analytics, or update checks.
+
 ## License
 
 LGPL-2.1 — same as UxPlay, which this project depends on. See [LICENSE](LICENSE).
