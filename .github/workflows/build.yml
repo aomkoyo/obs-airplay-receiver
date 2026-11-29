@@ -385,6 +385,13 @@ jobs:
             if not exist artifact\%%f exit /b 1
           )
 
+      - name: Verify DLL version metadata
+        shell: pwsh
+        run: |
+          $v = (Get-Item artifact/obs-airplay-receiver.dll).VersionInfo
+          $v | Format-List ProductName, ProductVersion, FileVersion
+          if ($v.ProductName -ne 'OBS AirPlay Receiver' -or -not $v.ProductVersion) { exit 1 }
+
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
 

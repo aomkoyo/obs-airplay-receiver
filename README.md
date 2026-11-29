@@ -154,8 +154,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 Only `obs-airplay-receiver.dll` and the installer built by this repository's GitHub Actions workflow are signed. Bundled third-party DLLs (FFmpeg, OpenSSL) are shipped as published by their upstream projects.
 
 Team roles:
-- Committers and reviewers: [Members team](https://github.com/aomkoyo/obs-airplay-receiver/graphs/contributors)
-- Approvers: [Owners](https://github.com/aomkoyo)
+- Committers and reviewers: [aomkoyo](https://github.com/aomkoyo)
+- Approvers: [aomkoyo](https://github.com/aomkoyo)
 
 Every release signing request is approved manually by an approver.
 
