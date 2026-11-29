@@ -1,15 +1,15 @@
 [Setup]
 AppName=OBS AirPlay Receiver
 ; Keep in sync with project(VERSION) in CMakeLists.txt (SignPath enforces matching metadata)
-AppVersion=2.2.0
-VersionInfoVersion=2.2.0
+AppVersion=2.3.0
+VersionInfoVersion=2.3.0
 VersionInfoProductName=OBS AirPlay Receiver
 AppPublisher=aomkoyo
 AppPublisherURL=https://github.com/aomkoyo/obs-airplay-receiver
 DefaultDirName={commonappdata}\obs-studio\plugins\obs-airplay-receiver
 DirExistsWarning=no
 OutputDir=.
-OutputBaseFilename=OBS-AirPlay-Receiver-Setup-v2.2.0
+OutputBaseFilename=OBS-AirPlay-Receiver-Setup-v2.3.0
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=admin
